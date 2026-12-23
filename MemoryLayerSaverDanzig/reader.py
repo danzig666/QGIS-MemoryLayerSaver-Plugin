@@ -19,7 +19,7 @@ from .mldata import (
     decode_geometry_value,
     is_geometry_field,
 )
-from .toolbox import log, log_warning, plugin_version, version_tuple
+from .toolbox import log, log_warning, plugin_version, total_features, version_tuple
 
 BATCH_SIZE = 5000
 # Above this number of placeholders, feature ids are not worth restoring
@@ -49,6 +49,14 @@ class Reader:
         self.close()
 
     def open(self):
+        try:
+            self.read_header()
+        except Exception:
+            # __exit__ is not called when __enter__ fails, and Windows does not let go of an open file
+            self.close()
+            raise
+
+    def read_header(self):
         self._file = QFile(self._filename)
         if not self._file.open(QIODevice.OpenModeFlag.ReadOnly):
             raise MldataError("Cannot open " + self._filename)
@@ -105,7 +113,7 @@ class Reader:
             if target is None:
                 log(f"Unknown layer {layer_id} in project. Skipping.")
                 self.skip_layer()
-            elif target.dataProvider().featureCount() > 0:
+            elif total_features(target) > 0:
                 log_warning(f"Memory layer {target.id()} is already loaded. Skipping.")
                 self.skip_layer()
             else:
@@ -296,8 +304,7 @@ class Reader:
         log("Reading layer " + layer.id())
         dp = layer.dataProvider()
         definition = self.read_definition()
-        dp.deleteAttributes(dp.attributeIndexes())
-        dp.addAttributes(definition["fields"])
+        kept = self.replace_fields(layer, definition["fields"])
         layer.updateFields()
         fields = dp.fields()
 
@@ -308,7 +315,10 @@ class Reader:
         pending = 0
         next_fid = 1
         try:
-            for fid, values, wkb in self.read_features(fields):
+            # What is in the file follows its own fields, whether or not the provider took them all
+            for fid, values, wkb in self.read_features(definition["fields"]):
+                if kept is not None:
+                    values = [values[i] for i in kept]
                 # The memory provider numbers features by itself: placeholders fill the gaps in the ids
                 if fid is not None and next_fid is not None:
                     if pending + fid - next_fid > MAX_FID_PLACEHOLDERS:
@@ -347,6 +357,28 @@ class Reader:
                     (layer.id(), f"{len(self._problems)} features needed changes to load: {shown}{more}")
                 )
                 log_warning(f"Layer {layer.name()}: {self.errors[-1][1]}")
+
+    def replace_fields(self, layer, fields):
+        """Give a layer the fields of the file. The provider leaves out those of a type it does not support.
+
+        Returns the indexes of the fields it took, None if it took them all."""
+        dp = layer.dataProvider()
+        dp.deleteAttributes(dp.attributeIndexes())
+        dp.addAttributes(fields)
+        if len(dp.fields()) == len(fields):
+            return None
+        dp.deleteAttributes(dp.attributeIndexes())
+        kept = []
+        for i, field in enumerate(fields):
+            before = len(dp.fields())
+            dp.addAttributes([field])
+            if len(dp.fields()) > before:
+                kept.append(i)
+            else:
+                error = f"field {field.name()} of type {field.typeName()} is not supported, its values were not loaded"
+                self.errors.append((layer.id(), error))
+                log_warning(f"Layer {layer.name()}: {error}")
+        return kept
 
     def flush(self, dp, batch, fields):
         """Add a batch of features, and return the ids the placeholders got.

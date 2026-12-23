@@ -45,6 +45,7 @@ from qgis.core import (  # noqa: E402
     QgsCoordinateReferenceSystem,
     QgsFeature,
     QgsField,
+    QgsFields,
     QgsGeometry,
     QgsProject,
     QgsReferencedGeometry,
@@ -111,7 +112,7 @@ for kind in ("information", "warning", "critical", "about", "question"):
 slot_errors = []
 sys.excepthook = lambda t, v, tb: slot_errors.append(f"{t.__name__}: {v}")
 
-from MemoryLayerSaverDanzig import layer_tools  # noqa: E402
+from MemoryLayerSaverDanzig import layer_tools, memory_layer_saver  # noqa: E402
 from MemoryLayerSaverDanzig.memory_layer_saver import MemoryLayerSaver  # noqa: E402
 from MemoryLayerSaverDanzig.mldata import FORMAT_V2, FORMAT_V3, MldataError  # noqa: E402
 from MemoryLayerSaverDanzig.reader import Reader  # noqa: E402
@@ -1583,7 +1584,6 @@ def export_dialog_fits_the_screen_with_many_errors():
     assert len(box.text().splitlines()) <= 10 and len(box.text()) < 1000, box.text()
 
 
-
 @test
 def layer_information_fits_the_screen_and_sorts_every_column():
     new_project("t")
@@ -1617,6 +1617,7 @@ def layer_information_fits_the_screen_and_sorts_every_column():
     dialog.deleteLater()
     proj.clear()
     assert plugin.info_dialog() is None
+
 
 def run_export(mode, target, answer_yes=False):
     """Go through the whole export of the plugin, with what the user would choose"""
@@ -1742,6 +1743,368 @@ def large_layer_batches_and_progress():
     reopen(path)
     assert counts() == {"A": 60000}
     assert [f["a"] for f in get("A").getFeatures()][-1] == 59999
+
+
+def temp_gpkg_layer(n=10):
+    src = layer("T", n, add=False)
+    path = str(Path(tempfile.mkdtemp()) / "t.gpkg")
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    QgsVectorFileWriter.writeAsVectorFormatV3(src, path, proj.transformContext(), options)
+    lyr = QgsVectorLayer(path, "T", "ogr")
+    proj.addMapLayer(lyr)
+    return lyr
+
+
+def change_value(lyr, fid, value):
+    lyr.startEditing()
+    assert lyr.changeAttributeValue(fid, 0, value)
+    assert lyr.commitChanges(), lyr.commitErrors()
+
+
+@test
+def embedded_data_is_loaded_with_the_separate_file_setting():
+    path = new_project("t")
+    layer("A", 5)
+    proj.write(path)
+    proj.clear()
+    Settings.set_mldata_embedded(False)
+    reopen(path)
+    assert counts() == {"A": 5}
+    # the next save moves the data, with nothing outdated left behind
+    assert proj.write(path)
+    assert entry_bytes(path) is None and Path(path + ".mldata").stat().st_size > 0
+    reopen(path)
+    assert counts() == {"A": 5}
+
+
+@test
+def switching_to_a_separate_file_leaves_no_outdated_embedded_data():
+    path = new_project("t")
+    layer("A", 5)
+    proj.write(path)
+    Settings.set_mldata_embedded(False)
+    edit_add_feature(get("A"))
+    proj.write(path)
+    proj.clear()
+    # opened by someone with the default settings
+    Settings.set_mldata_embedded(True)
+    reopen(path)
+    assert counts() == {"A": 6}
+
+
+@test
+def different_embedded_data_is_pointed_out_and_kept():
+    path = new_project("t")
+    a = layer("A", 5)
+    proj.write(path)
+    embedded = entry_bytes(path)
+    # as older versions left it: a separate file next to embedded data
+    edit_add_feature(a)
+    with Writer(path + ".mldata") as w:
+        w.write_layers([a])
+    Settings.set_mldata_embedded(False)
+    reopen(path)
+    assert counts() == {"A": 6}
+    assert any("embeds different data" in m for m in iface.bar.messages), iface.bar.messages
+    assert proj.write(path)
+    assert entry_bytes(path) is None
+    assert Path(path + ".mldata.embedded.bak").read_bytes() == embedded
+
+
+@test
+def damaged_embedded_data_is_kept_when_moving_to_a_separate_file():
+    path = new_project("t")
+    layer("A", 50), layer("B", 50)
+    proj.write(path)
+    replace_mldata(path, lambda d: d[: len(d) // 2])
+    half = entry_bytes(path)
+    Settings.set_mldata_embedded(False)
+    reopen(path)
+    assert plugin.load_failed
+    assert proj.write(path)
+    assert Path(path + ".mldata.embedded.bak").read_bytes() == half
+
+
+@test
+def save_as_over_another_project_with_separate_files():
+    Settings.set_mldata_embedded(False)
+    other = new_project("other")
+    layer("Old", 2)
+    proj.write(other)
+    path = new_project("t")
+    layer("A", 7)
+    proj.write(path)
+    assert not plugin.has_modified_layers
+    proj.write(other)
+    reopen(other)
+    assert counts() == {"A": 7}
+    reopen(path)
+    assert counts() == {"A": 7}
+
+
+@test
+def excluding_and_including_a_loaded_layer_takes_effect_at_once():
+    path = new_project("t")
+    a = layer("A", 2, add=False)
+    a.setCustomProperty("SaveMemoryProvider", False)
+    proj.addMapLayer(a)
+    assert a.customProperty("skipMemoryLayersCheck") is None
+    a.setCustomProperty("SaveMemoryProvider", True)
+    assert a.customProperty("skipMemoryLayersCheck") == 1
+    proj.write(path)
+    change_value(a, 1, 42)
+    assert plugin.has_modified_layers
+    proj.write(path)
+    reopen(path)
+    assert sorted(f["a"] for f in get("A").getFeatures()) == [1, 42]
+    get("A").setCustomProperty("SaveMemoryProvider", False)
+    # QGIS has to warn about it on exit again
+    assert get("A").customProperty("skipMemoryLayersCheck") is None
+    get("A").removeCustomProperty("SaveMemoryProvider")
+    assert get("A").customProperty("skipMemoryLayersCheck") == 1
+
+
+@test
+def loaded_layer_with_a_filter_hiding_everything_is_not_loaded_twice():
+    a = layer("A", 3)
+    a.setSubsetString('"a" > 100')
+    assert a.featureCount() == 0
+    f = str(WORK / "hidden.mldata")
+    with Writer(f) as w:
+        w.write_layers([a])
+    with Reader(f) as r:
+        r.read_layers([a])
+    a.setSubsetString("")
+    assert a.featureCount() == 3
+
+
+@test
+def field_the_provider_does_not_support_does_not_shift_the_others():
+    a, b = layer("A", 3), layer("B", 2)
+    a.startEditing()
+    for fid in (1, 2, 3):
+        a.changeAttributeValue(fid, 1, f"s{fid}")
+    assert a.commitChanges()
+
+    class Provider:
+        def __getattr__(self, name):
+            return getattr(a.dataProvider(), name)
+
+        def fields(self):
+            fields = QgsFields()
+            fields.append(QgsField("a", QMetaType.Type.QColor, "color"))
+            fields.append(a.dataProvider().fields()[1])
+            return fields
+
+    class Layer:
+        def __getattr__(self, name):
+            return getattr(a, name)
+
+        def dataProvider(self):
+            return Provider()
+
+    for version in (FORMAT_V2, FORMAT_V3):
+        f = str(WORK / f"unsupported{version}.mldata")
+        with Writer(f, version, 2) as w:
+            w.write_layers([Layer(), b])
+        new_a, new_b = QgsVectorLayer("Point", "A", "memory"), QgsVectorLayer("Point", "B", "memory")
+        try:
+            with Reader(f) as r:
+                r.read_layers({a.id(): new_a, b.id(): new_b})
+            raise AssertionError("the missing field was not reported")
+        except MldataError as e:
+            assert "field a of type color" in str(e), e
+        assert [x.name() for x in new_a.fields()] == ["s"]
+        assert [x["s"] for x in new_a.getFeatures()] == ["s1", "s2", "s3"]
+        assert new_b.featureCount() == 2
+
+
+@test
+def converting_a_filtered_layer_keeps_everything():
+    lyr = temp_gpkg_layer()
+    lyr.setSubsetString('"a" < 3')
+    proj.layerTreeRoot().findLayer(lyr.id()).setItemVisibilityChecked(False)
+    converted = layer_tools.convert_to_memory_layer(lyr)
+    assert converted.featureCount() == 3 and converted.subsetString() == '"a" < 3'
+    assert not proj.layerTreeRoot().findLayer(converted.id()).itemVisibilityChecked()
+    converted.setSubsetString("")
+    assert converted.featureCount() == 10
+
+
+@test
+def restoring_from_a_file_which_is_no_archive_is_reported():
+    bad = WORK / "bad.qgz"
+    bad.write_bytes(b"not a zip")
+    original = QFileDialog.getOpenFileName
+    QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (str(bad), ""))
+    try:
+        plugin.restore_from_file()
+    finally:
+        QFileDialog.getOpenFileName = original
+    assert len(dialogs) == 1 and dialogs[0][0] == "warning", dialogs
+
+
+@test
+def geometry_field_does_not_stop_a_forced_v2_save():
+    Settings.set_file_format(FORMAT_ALWAYS_V2)
+    path = new_project("t")
+    g = QgsVectorLayer("Point?crs=EPSG:4326", "G", "memory")
+    g.dataProvider().addAttributes([QgsField("g", QMetaType.Type.User, "geometry")])
+    g.updateFields()
+    f = QgsFeature(g.fields())
+    f.setAttributes(
+        [QgsReferencedGeometry(QgsGeometry.fromWkt("POINT(1 2)"), QgsCoordinateReferenceSystem("EPSG:4326"))]
+    )
+    g.dataProvider().addFeatures([f])
+    proj.addMapLayer(g)
+    layer("B", 3)
+    proj.write(path)
+    assert not iface.bar.messages, iface.bar.messages
+    reopen(path)
+    assert not plugin.load_failed
+    assert counts() == {"G": 1, "B": 3}
+
+
+def open_without_plugin(path):
+    """The plugin has to be created again after this"""
+    proj.clear()
+    plugin.unload()
+    assert proj.read(path)
+    assert set(counts().values()) == {0}
+
+
+def enable_plugin():
+    global plugin
+    plugin = MemoryLayerSaver()
+    plugin.initGui()
+
+
+@test
+def enabling_the_plugin_loads_the_open_project():
+    path = new_project("t")
+    layer("A", 5), layer("B", 5)
+    proj.write(path)
+    open_without_plugin(path)
+    edit_add_feature(get("A"))
+    enable_plugin()
+    # A already holds something, B would have been replaced with nothing on the next save
+    assert counts() == {"A": 1, "B": 5}
+    proj.write(path)
+    reopen(path)
+    assert counts() == {"A": 1, "B": 5}
+
+
+@test
+def enabling_the_plugin_during_an_edit_session_protects_the_file():
+    path = new_project("t")
+    layer("A", 5), layer("B", 5)
+    proj.write(path)
+    good = entry_bytes(path)
+    open_without_plugin(path)
+    get("B").startEditing()
+    enable_plugin()
+    assert plugin.load_failed
+    edit_add_feature(get("A"))
+    proj.write(path)
+    assert entry_bytes(path) == good
+    get("B").rollBack()
+
+
+@test
+def reloading_the_plugin_leaves_loaded_layers_alone():
+    path = new_project("t")
+    layer("A", 5)
+    layer("Empty", 0)
+    proj.write(path)
+    plugin.unload()
+    enable_plugin()
+    assert counts() == {"A": 5, "Empty": 0}
+    assert not iface.bar.messages and not dialogs
+
+
+@test
+def data_which_cannot_be_kept_aside_is_not_overwritten():
+    path = new_project("t")
+    layer("A", 50), layer("B", 50)
+    proj.write(path)
+    replace_mldata(path, lambda d: d[: len(d) // 2])
+    half = entry_bytes(path)
+    reopen(path)
+    answer["value"] = QMessageBox.StandardButton.Yes
+
+    class NoCopy(QFile):
+        copy = staticmethod(lambda *args: False)
+
+    edit_add_feature(next(lyr for lyr in proj.mapLayers().values() if lyr.featureCount()))
+    memory_layer_saver.QFile = NoCopy
+    try:
+        # The project itself has to be saved nonetheless
+        assert proj.write(path), proj.error()
+    finally:
+        memory_layer_saver.QFile = QFile
+    assert entry_bytes(path) == half
+    assert plugin.load_failed and plugin.has_modified_layers
+
+
+@test
+def export_reports_every_layer_of_the_same_name():
+    a, b = layer("S", 1), layer("S", 1)
+    a.startEditing(), b.startEditing()
+    for export, target in (
+        (layer_tools.export_to_geopackage, str(WORK / "same.gpkg")),
+        (layer_tools.export_to_separate_geopackages, str(WORK)),
+    ):
+        exported, errors = export([a, b], target)
+        assert not exported and len(errors) == 2, errors
+    a.rollBack(), b.rollBack()
+
+
+def export_menu_to(target):
+    """Run the export of a project with a single layer. Returns the texts of the result boxes."""
+    shown = []
+
+    class Box:
+        def exec(self):
+            return QMessageBox.StandardButton.No
+
+    def result_box(message, errors, ask):
+        shown.append(message)
+        return Box()
+
+    original = QFileDialog.getSaveFileName
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (target, ""))
+    plugin.export_result_box = result_box
+    try:
+        plugin.export_layers()
+    finally:
+        QFileDialog.getSaveFileName = original
+        del plugin.export_result_box
+    return shown
+
+
+@test
+def export_never_replaces_a_file_the_project_uses():
+    target = str(Path(tempfile.mkdtemp(dir=WORK)) / "used.gpkg")
+    exported, errors = layer_tools.export_to_geopackage([layer("First", 4)], target)
+    assert not errors
+    layer_tools.switch_to_geopackage(exported)
+    layer("Second", 2)
+    assert export_menu_to(target) == []
+    assert dialogs and "used by layers of this project" in dialogs[-1][1], dialogs
+    assert get("First").featureCount() == 4
+
+
+@test
+def export_asks_before_replacing_a_file_named_without_extension():
+    target = Path(tempfile.mkdtemp(dir=WORK)) / "out.gpkg"
+    target.write_bytes(b"something else")
+    layer("A", 2)
+    assert export_menu_to(str(target.with_suffix(""))) == []
+    assert target.read_bytes() == b"something else"
+    answer["value"] = QMessageBox.StandardButton.Yes
+    assert len(export_menu_to(str(target.with_suffix("")))) == 1
+    assert target.read_bytes() != b"something else"
 
 
 def reset():

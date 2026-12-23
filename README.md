@@ -33,7 +33,7 @@ Data loss:
 Changes that were not saved:
 
 - Filter changes, field renames and most edits made through the data provider now cause a rewrite.
-- Switching the storage mode no longer leaves an outdated file in use.
+- Switching the storage mode no longer leaves an outdated file in use, and data is read from wherever it is, whatever the setting.
 
 Other:
 
@@ -73,6 +73,9 @@ With "Keep a backup of the previous data" turned on in the settings (off by defa
 no memory layer is left, these files are removed from the project: at once if the layers were made permanent, on the
 save after that if they were deleted. Whatever this setting, overwriting a file which could not be loaded keeps it in a
 `.failed-load.bak` file.
+
+When the data moves to a separate file, it leaves the project. If the project embeds different data which was not
+loaded, that data is kept in a `<project file>.mldata.embedded.bak` file.
 
 ## What is saved
 

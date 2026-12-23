@@ -47,7 +47,7 @@ class LayerConnector(QObject):
     def disconnect_layers(self, layer_ids=None):
         """Disconnect from all the layers already in the project"""
 
-        if not layer_ids:
+        if layer_ids is None:
             for layer in QgsProject.instance().mapLayers().values():
                 self.disconnect_layer(layer)
         else:

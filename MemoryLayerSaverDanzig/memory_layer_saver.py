@@ -1,5 +1,7 @@
 import configparser
+import filecmp
 import tempfile
+import zipfile
 from pathlib import Path
 
 from qgis import utils as qgis_utils
@@ -20,15 +22,16 @@ from .layer_tools import (
     export_to_separate_geopackages,
     extract_entry,
     mldata_entries,
+    project_uses_file,
     restore_layers,
     switch_to_geopackage,
     temporary_file_layers,
 )
 from .mldata import FORMAT_V2, FORMAT_V3, MldataError, needs_v3
 from .reader import Reader
-from .settings import FORMAT_ALWAYS_V2, FORMAT_ALWAYS_V3, SKIP_MEMORY_LAYERS_CHECK_KEY, Settings
+from .settings import FORMAT_ALWAYS_V2, FORMAT_ALWAYS_V3, SAVE_LAYER_KEY, SKIP_MEMORY_LAYERS_CHECK_KEY, Settings
 from .settings_dialog import SettingsDialog
-from .toolbox import Progress, log, log_error, log_warning, unfiltered_provider
+from .toolbox import Progress, log, log_error, log_warning, total_features
 from .writer import Writer
 
 DIR_PLUGIN_ROOT: Path = Path(__file__).parent
@@ -39,6 +42,8 @@ MLDATA_NAME = "layers.mldata"
 BACKUP_SUFFIX = ".bak"
 # Keeps what could not be loaded out of the way of the regular backups
 FAILED_LOAD_SUFFIX = ".failed-load.bak"
+# Keeps embedded data which was not loaded, when a separate file takes over
+EMBEDDED_SUFFIX = ".embedded.bak"
 # Below these, saving and loading are too quick for a progress indicator to be useful
 PROGRESS_MIN_FEATURES = 50000
 PROGRESS_MIN_BYTES = 5000000
@@ -51,7 +56,9 @@ class MemoryLayerSaver(LayerConnector):
         self.load_failed = False
         self._busy = False
         self._fingerprints = {}
-        self._stored_legacy_mode = None
+        self._stored_place = None
+        self._keep_embedded = False
+        self._tracked_layer_ids = set()
         self._moved_layer_ids = set()
         self._has_orphaned_data = False
         self._warned_temporary_layers = set()
@@ -99,7 +106,8 @@ class MemoryLayerSaver(LayerConnector):
         self.settings_action.triggered.connect(self.show_settings)
 
         Settings.restore_ask_to_save_memory_layers()
-        self.stand_aside_for_original_plugin()
+        if not self.stand_aside_for_original_plugin():
+            self.load_open_project()
         log("MemoryLayerSaver loaded")
 
     def tr(self, message, *args, **kwargs):
@@ -121,7 +129,8 @@ class MemoryLayerSaver(LayerConnector):
         self.has_modified_layers = False
         self.load_failed = False
         self._fingerprints = {}
-        self._stored_legacy_mode = None
+        self._stored_place = None
+        self._keep_embedded = False
         self._moved_layer_ids = set()
         self._has_orphaned_data = False
         self._warned_temporary_layers = set()
@@ -140,10 +149,32 @@ class MemoryLayerSaver(LayerConnector):
         )
 
     def connect_layer(self, layer):
+        if Settings.is_memory_layer(layer):
+            layer.customPropertyChanged.connect(self.on_custom_property_changed)
+        self.track_layer(layer)
+
+    def disconnect_layer(self, layer):
+        try:
+            layer.customPropertyChanged.disconnect(self.on_custom_property_changed)
+        except (AttributeError, TypeError):  # layer was not previously connected
+            pass
+        self.untrack_layer(layer)
+
+    def on_custom_property_changed(self, key):
+        """A layer can be excluded from saving, or included again, at any time"""
+        if key != SAVE_LAYER_KEY:
+            return
+        layer = self.sender()
+        self.untrack_layer(layer)
+        self.track_layer(layer)
+        self.has_modified_layers = True
+
+    def track_layer(self, layer):
         if Settings.is_saved_layer(layer):
             for signal in self.layer_signals(layer):
                 signal.connect(self.set_project_dirty)
             layer.dataSourceChanged.connect(self.on_data_source_changed)
+            self._tracked_layer_ids.add(layer.id())
             # The warning of QGIS on exit is pointless for this layer. It stays on for anything else.
             layer.setCustomProperty(SKIP_MEMORY_LAYERS_CHECK_KEY, 1)
             # Connect layer will be called when a layer is added to the project
@@ -153,8 +184,9 @@ class MemoryLayerSaver(LayerConnector):
         elif Settings.is_memory_layer(layer):
             layer.removeCustomProperty(SKIP_MEMORY_LAYERS_CHECK_KEY)
 
-    def disconnect_layer(self, layer):
+    def untrack_layer(self, layer):
         try:
+            self._tracked_layer_ids.discard(layer.id())
             for signal in self.layer_signals(layer):
                 signal.disconnect(self.set_project_dirty)
             layer.dataSourceChanged.disconnect(self.on_data_source_changed)
@@ -171,7 +203,8 @@ class MemoryLayerSaver(LayerConnector):
         if self.stand_aside_for_original_plugin():
             return
         self.load_failed = False
-        filepath = self.memory_layer_file()
+        self._keep_embedded = False
+        filepath = self.file_to_load()
         layers = list(self.memory_layers())
         orphaned = False
         # Projects saved by older plugin versions may hold an empty attachment
@@ -188,6 +221,7 @@ class MemoryLayerSaver(LayerConnector):
             except Exception as e:
                 # From there on the file holds more than the layers, it must not be overwritten
                 self.load_failed = True
+                self._keep_embedded = True
                 log_error(f"Error reloading memory layers: {e}")
                 QMessageBox.warning(
                     iface.mainWindow(),
@@ -207,9 +241,47 @@ class MemoryLayerSaver(LayerConnector):
             orphaned = self.file_has_layers(filepath)
 
         self.warn_about_mismatching_legacy_file()
+        self.warn_about_unread_embedded_data(filepath)
         self.set_stored_state(layers)
+        self._stored_place = self.place_of(filepath)
         # Older plugin versions left the data of the layers which were not memory layers any more
         self._has_orphaned_data = orphaned
+
+    def load_open_project(self):
+        """The plugin was enabled while a project was open: its memory layers are still empty, and saving
+        them would replace their data. Layers which hold features are left as they are."""
+        empty = [layer for layer in self.memory_layers() if not total_features(layer)]
+        filepath = self.file_to_load()
+        if not empty or QFileInfo(filepath).size() <= 0:
+            return
+        try:
+            with Reader(filepath) as reader:
+                stored = {info["id"] for info in reader.scan() if info["features"]}
+                damaged = bool(reader.errors)
+        except MldataError:
+            stored, damaged = set(), True
+        waiting = [layer for layer in empty if layer.id() in stored]
+        if not waiting and not damaged:
+            return
+        if any(layer.isEditable() for layer in empty):
+            # Their fields cannot be replaced under an edit session. The data must still not be overwritten.
+            self.load_failed = True
+            self._keep_embedded = True
+            iface.messageBar().pushMessage(
+                self.tr("Memory Layer Saver"),
+                self.tr(
+                    "The memory layers of this project are not loaded, as some are being edited. "
+                    "Reopen the project to load them."
+                ),
+                Qgis.MessageLevel.Warning,
+                0,
+            )
+            return
+        self.load_data()
+        # What happened before the plugin was enabled is not known
+        self.has_modified_layers = True
+        for layer in waiting:
+            layer.triggerRepaint()
 
     def save_data(self):
         """Write the layers to the .mldata file"""
@@ -217,6 +289,10 @@ class MemoryLayerSaver(LayerConnector):
             return
 
         layers = list(self.memory_layers())
+        for layer in layers:
+            # Some changes of a layer are not reported, such as a pasted style with its custom properties
+            if layer.id() not in self._tracked_layer_ids:
+                self.track_layer(layer)
         self.warn_about_temporary_layers()
         self.warn_about_uncommitted_edits(layers)
 
@@ -250,7 +326,7 @@ class MemoryLayerSaver(LayerConnector):
                 self.backup_file(filepath, BACKUP_SUFFIX)
             else:
                 self.remove_data_file(BACKUP_SUFFIX)
-            total = sum(self.total_features(layer) for layer in layers)
+            total = sum(total_features(layer) for layer in layers)
             if total >= PROGRESS_MIN_FEATURES:
                 progress = Progress(self.tr("Saving memory layers"), total)
             with Writer(filepath, self.format_version(layers), len(layers), progress) as writer:
@@ -273,6 +349,7 @@ class MemoryLayerSaver(LayerConnector):
             if progress:
                 progress.finish()
 
+        self.discard_embedded_data()
         self.load_failed = False
         self.set_stored_state(layers)
 
@@ -309,11 +386,6 @@ class MemoryLayerSaver(LayerConnector):
         self.has_modified_layers = self.has_modified_layers or modified
 
     @staticmethod
-    def total_features(layer):
-        with unfiltered_provider(layer):
-            return layer.dataProvider().featureCount()
-
-    @staticmethod
     def format_version(layers):
         file_format = Settings.file_format()
         if file_format == FORMAT_ALWAYS_V2:
@@ -331,7 +403,7 @@ class MemoryLayerSaver(LayerConnector):
     def set_stored_state(self, layers):
         """Remember what the file holds, to detect the changes"""
         self.has_modified_layers = False
-        self._stored_legacy_mode = Settings.legacy_mode()
+        self._stored_place = self.current_place()
         self._fingerprints = {layer.id(): self.fingerprint(layer) for layer in layers}
         self._moved_layer_ids = set()
         self._has_orphaned_data = False
@@ -349,6 +421,7 @@ class MemoryLayerSaver(LayerConnector):
         if not has_data:
             self.remove_data_file("")
             self.remove_data_file(BACKUP_SUFFIX)
+            self.discard_embedded_data()
             return
         if not self.may_overwrite(filepath, []):
             self.has_modified_layers = True
@@ -358,6 +431,7 @@ class MemoryLayerSaver(LayerConnector):
         else:
             self.remove_data_file(BACKUP_SUFFIX)
         self.remove_data_file("")
+        self.discard_embedded_data()
         self.load_failed = False
         self.set_stored_state([])
 
@@ -367,7 +441,8 @@ class MemoryLayerSaver(LayerConnector):
             or self._has_orphaned_data
             or Settings.always_rewrite()
             or (not Settings.keep_backup() and self.data_file(BACKUP_SUFFIX))
-            or self._stored_legacy_mode != Settings.legacy_mode()
+            or self._stored_place != self.current_place()
+            or (Settings.legacy_mode() and self.attached_file(MLDATA_NAME))
             or self._fingerprints != {layer.id(): self.fingerprint(layer) for layer in layers}
         )
 
@@ -384,10 +459,13 @@ class MemoryLayerSaver(LayerConnector):
             ):
                 self.push_not_saved_warning()
                 return False
-            self.backup_file(filepath, FAILED_LOAD_SUFFIX)
+            if not self.backup_file(filepath, FAILED_LOAD_SUFFIX):
+                # Nothing else holds this data
+                self.push_not_saved_warning()
+                return False
             return True
 
-        if layers and not sum(self.total_features(layer) for layer in layers) and self.file_has_features(filepath):
+        if layers and not sum(total_features(layer) for layer in layers) and self.file_has_features(filepath):
             if not self.confirm_overwrite(
                 self.tr(
                     "All memory layers of this project are empty, but the file saved with it holds features. "
@@ -440,8 +518,46 @@ class MemoryLayerSaver(LayerConnector):
         if Settings.legacy_mode():
             path = self.legacy_memory_layer_file() + suffix
             return path if QFileInfo(path).exists() else None
-        name = MLDATA_NAME + suffix
+        return self.attached_file(MLDATA_NAME + suffix)
+
+    @staticmethod
+    def attached_file(name):
+        # Attached files are prefixed with a random string
         return next((f for f in QgsProject.instance().attachedFiles() if f.endswith(name)), None)
+
+    def current_place(self):
+        """Where the data goes with the current settings: a separate file, or "" for the project itself"""
+        return self.legacy_memory_layer_file() if Settings.legacy_mode() else ""
+
+    def place_of(self, filepath):
+        """Same as current_place, for a file which was loaded"""
+        if filepath and QFileInfo(filepath).size() > 0:
+            return filepath if filepath == self.legacy_memory_layer_file() else ""
+        return self.current_place()
+
+    def file_to_load(self):
+        """The settings tell where to write. The data of a project is read from wherever it is."""
+        filepath = self.memory_layer_file()
+        if Settings.legacy_mode() and QFileInfo(filepath).size() <= 0:
+            return self.attached_file(MLDATA_NAME) or filepath
+        return filepath
+
+    def discard_embedded_data(self):
+        """Once the data is in a separate file, what the project still embeds is outdated, and would be
+        loaded instead of the file wherever the data is expected in the project."""
+        if not Settings.legacy_mode():
+            return
+        embedded = self.attached_file(MLDATA_NAME)
+        if embedded:
+            if self._keep_embedded and QFileInfo(embedded).size() > 0:
+                target = self.legacy_memory_layer_file() + EMBEDDED_SUFFIX
+                if not self.copy_file(embedded, target):
+                    return
+            QgsProject.instance().removeAttachedFile(embedded)
+        self._keep_embedded = False
+        backup = self.attached_file(MLDATA_NAME + BACKUP_SUFFIX)
+        if backup and not Settings.keep_backup():
+            QgsProject.instance().removeAttachedFile(backup)
 
     def remove_data_file(self, suffix):
         path = self.data_file(suffix)
@@ -453,16 +569,26 @@ class MemoryLayerSaver(LayerConnector):
             QgsProject.instance().removeAttachedFile(path)
 
     def backup_file(self, filepath, suffix):
-        """Copy a mldata file aside, in the same place as the file itself"""
+        """Copy a mldata file aside, in the same place as the file itself. Returns whether it worked."""
         if Settings.legacy_mode():
             target = filepath + suffix
         else:
             name = MLDATA_NAME + suffix
-            target = next((f for f in QgsProject.instance().attachedFiles() if f.endswith(name)), None)
-            target = target or QgsProject.instance().createAttachedFile(name)
+            target = self.attached_file(name) or QgsProject.instance().createAttachedFile(name)
+        if self.copy_file(filepath, target):
+            return True
+        if not Settings.legacy_mode():
+            # QGIS cannot save a project whose attached files are missing
+            QgsProject.instance().removeAttachedFile(target)
+        return False
+
+    @staticmethod
+    def copy_file(filepath, target):
         QFile.remove(target)
-        if not QFile.copy(filepath, target):
-            log_warning(f"Cannot back up {filepath} to {target}")
+        if QFile.copy(filepath, target):
+            return True
+        log_warning(f"Cannot back up {filepath} to {target}")
+        return False
 
     @staticmethod
     def remove_empty_attachment(filepath):
@@ -522,6 +648,27 @@ class MemoryLayerSaver(LayerConnector):
                 Qgis.MessageLevel.Warning,
                 0,
             )
+
+    def warn_about_unread_embedded_data(self, filepath):
+        """Nothing tells which of a separate file and of different embedded data is the right one"""
+        if not Settings.legacy_mode():
+            return
+        embedded = self.attached_file(MLDATA_NAME)
+        if not embedded or embedded == filepath or QFileInfo(embedded).size() <= 0:
+            return
+        if filecmp.cmp(embedded, filepath, shallow=False):
+            return
+        self._keep_embedded = True
+        name = QFileInfo(self.legacy_memory_layer_file()).fileName()
+        iface.messageBar().pushMessage(
+            self.tr("Memory Layer Saver"),
+            self.tr(
+                "The memory layers were loaded from {0}, but the project also embeds different data. "
+                "The next save moves it to {1}. Use 'Restore layers from file' if layers are not as expected."
+            ).format(name, name + EMBEDDED_SUFFIX),
+            Qgis.MessageLevel.Warning,
+            0,
+        )
 
     def memory_layers(self):
         """Return a list of all memory layers in the project"""
@@ -583,7 +730,7 @@ class MemoryLayerSaver(LayerConnector):
         version = self.format_version(layers)
         sizes = []
         progress = None
-        total = sum(self.total_features(layer) for layer in layers)
+        total = sum(total_features(layer) for layer in layers)
         if total >= PROGRESS_MIN_FEATURES:
             progress = Progress(self.tr("Measuring memory layers"))
         try:
@@ -628,6 +775,20 @@ class MemoryLayerSaver(LayerConnector):
                 return
             if not target.lower().endswith(".gpkg"):
                 target += ".gpkg"
+                # The file dialog only asked about the name without its extension
+                if QFileInfo(target).exists() and not self.confirm_overwrite(
+                    self.tr("{0} already exists. Replace it?").format(target)
+                ):
+                    return
+            if project_uses_file(target):
+                QMessageBox.warning(
+                    iface.mainWindow(),
+                    self.tr("Export memory layers"),
+                    self.tr(
+                        "{0} is used by layers of this project, and would be replaced. Choose another file."
+                    ).format(target),
+                )
+                return
             exported, errors = export_to_geopackage(layers, target)
 
         message = self.tr("{0} layers exported to {1}.").format(len(exported), target)
@@ -714,7 +875,8 @@ class MemoryLayerSaver(LayerConnector):
                 dialog = RestoreDialog(path, infos, version, iface.mainWindow())
                 if dialog.exec() and dialog.selected_infos():
                     restore_layers(path, dialog.selected_infos())
-            except (MldataError, OSError) as e:
+            # RuntimeError: encrypted archives
+            except (MldataError, OSError, RuntimeError, zipfile.BadZipFile) as e:
                 QMessageBox.warning(iface.mainWindow(), self.tr("Restore layers from file"), str(e))
 
     def show_about(self):

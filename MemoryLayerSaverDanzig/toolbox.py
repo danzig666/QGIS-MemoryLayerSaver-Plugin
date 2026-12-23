@@ -38,6 +38,12 @@ def unfiltered_provider(layer):
         dp.blockSignals(blocked)
 
 
+def total_features(layer):
+    """The number of features of a layer, whatever its filter"""
+    with unfiltered_provider(layer):
+        return layer.dataProvider().featureCount()
+
+
 class Progress:
     """Show the progress of a long main thread operation in the task manager"""
 

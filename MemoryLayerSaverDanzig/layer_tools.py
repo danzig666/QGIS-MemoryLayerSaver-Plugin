@@ -30,7 +30,7 @@ from qgis.PyQt.QtXml import QDomDocument
 
 from .reader import Reader, wkb_type_name
 from .settings import Settings
-from .toolbox import log_warning, unfiltered_provider
+from .toolbox import log_warning, total_features, unfiltered_provider
 
 RESERVED_FILE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.IGNORECASE)
 MAX_ERROR_LENGTH = 100
@@ -120,6 +120,31 @@ def discard_table(path, table, whole_file):
         log_warning(f"Cannot remove the incomplete table {table} from {path}: {e}")
 
 
+def add_error(errors, layer, error):
+    """Several layers can have the same name, and each error has to be reported"""
+    name = layer.name()
+    index = 1
+    while name in errors:
+        index += 1
+        name = f"{layer.name()} ({index})"
+    errors[name] = error
+
+
+def project_uses_file(path):
+    """Whether a layer of the project reads from a file, which cannot be replaced then"""
+    target = Path(path)
+    if not target.exists():
+        return False
+    for layer in QgsProject.instance().mapLayers().values():
+        source = QgsProviderRegistry.instance().decodeUri(layer.providerType(), layer.source()).get("path")
+        try:
+            if source and target.samefile(source):
+                return True
+        except (OSError, ValueError):  # not a file
+            continue
+    return False
+
+
 def export_layer(layer, path, table, overwrite_file):
     """Export the whole content of a layer, whatever its filter. Returns the error, if any."""
     context = QgsProject.instance().transformContext()
@@ -149,12 +174,12 @@ def export_to_geopackage(layers, path):
     used = set()
     for layer in layers:
         if layer.isEditable():
-            errors[layer.name()] = "the layer is being edited"
+            add_error(errors, layer, "the layer is being edited")
             continue
         table = unique_table_name(layer.name(), used)
         error = export_layer(layer, path, table, not exported)
         if error:
-            errors[layer.name()] = error
+            add_error(errors, layer, error)
             discard_table(path, table, not exported)
         else:
             exported[layer] = (path, table)
@@ -169,13 +194,13 @@ def export_to_separate_geopackages(layers, folder):
     errors = {}
     for layer in layers:
         if layer.isEditable():
-            errors[layer.name()] = "the layer is being edited"
+            add_error(errors, layer, "the layer is being edited")
             continue
         path = unique_file_path(folder, layer.name())
         table = unique_table_name(layer.name(), set())
         error = export_layer(layer, path, table, True)
         if error:
-            errors[layer.name()] = error
+            add_error(errors, layer, error)
             discard_table(path, table, True)
         else:
             exported[layer] = (path, table)
@@ -226,13 +251,22 @@ def temporary_file_layers():
 def convert_to_memory_layer(layer):
     """Replace a layer with a memory layer holding its features, at the same place in the layer tree"""
     project = QgsProject.instance()
-    memory_layer = layer.materialize(QgsFeatureRequest())
+    subset = layer.subsetString()
+    # The original leaves the project: the features its filter hides have to be converted too
+    expected = -1 if layer.isEditable() else total_features(layer)
+    with unfiltered_provider(layer):
+        memory_layer = layer.materialize(QgsFeatureRequest())
     if memory_layer is None or not memory_layer.isValid():
+        return None
+    if memory_layer.featureCount() < expected:
+        log_warning(f"Only {memory_layer.featureCount()} of {expected} features of {layer.name()} can be converted")
         return None
     memory_layer.setName(layer.name())
     style = QDomDocument()
     layer.exportNamedStyle(style)
     memory_layer.importNamedStyle(style)
+    if subset and not memory_layer.setSubsetString(subset):
+        log_warning(f"Cannot apply the filter of layer {layer.name()} to its memory layer: {subset}")
 
     root = project.layerTreeRoot()
     node = root.findLayer(layer.id())
@@ -241,7 +275,9 @@ def convert_to_memory_layer(layer):
         root.addLayer(memory_layer)
     else:
         parent = node.parent()
-        parent.insertLayer(parent.children().index(node), memory_layer)
+        new_node = parent.insertLayer(parent.children().index(node), memory_layer)
+        new_node.setItemVisibilityChecked(node.itemVisibilityChecked())
+        new_node.setExpanded(node.isExpanded())
     project.removeMapLayer(layer.id())
     return memory_layer
 

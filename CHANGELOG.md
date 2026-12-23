@@ -3,6 +3,30 @@
 This is the changelog of a fork of [Memory Layer Saver](https://github.com/YoannQDQ/qgis-memory-layer-saver). Versions up to 6.0.1 are the original project,
 and all issue numbers below refer to its issue tracker.
 
+## [6.2.4] - 2026-12-24
+Data safety:
+- With "Embed mldata file" turned off, projects with embedded data opened with empty memory layers. The data is now
+  read from wherever it is
+- After switching to a separate file, the project kept its outdated embedded data, which was loaded instead of the file
+  with the default settings. It now leaves the project on save. If it differs from the separate file and it is not
+  known which one is right, a warning is shown and it is kept in a `.embedded.bak` file
+- With separate files, "Save as" over another project kept the data of that other project, so layers were lost
+- Enabling the plugin while a project is open now loads its memory layers. They stayed empty, and saving after
+  editing one of them erased the data of the others
+- A layer included again with the `SaveMemoryProvider` property had its later edits ignored by the save, and QGIS did
+  not warn on exit about a layer excluded after it was added
+- Data which could not be loaded is no longer replaced when it cannot be kept aside first
+- A field of a type the memory provider does not support no longer makes the rest of the file unreadable
+- A layer whose filter hides everything could be loaded a second time, which duplicated its features
+- "Always v2" no longer makes the save fail in QGIS 3 for layers with geometry fields
+
+Tools:
+- Converting a filtered temporary layer dropped the features hidden by its filter. All are now converted, and the
+  filter and visibility are kept. A layer which cannot be converted completely is left as it is
+- The GeoPackage export refuses to replace a file used by the project, asks before replacing a file when the extension
+  was left out, and reports each layer it could not export when several have the same name
+- Restoring from a file which is not a valid archive shows a message instead of a Python error
+
 ## [6.2.3] - 2026-11-09
 - The memory layer information no longer outgrows the screen: it is a table which scrolls, with the number of
   features, the size each layer adds to the saved project, the number of fields, the geometry type and the group of

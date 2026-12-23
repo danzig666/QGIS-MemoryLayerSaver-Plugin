@@ -159,6 +159,7 @@ class Writer:
             encoded = [
                 (i, self.datetime_v2) for i, field in enumerate(fields) if field.type() == QMetaType.Type.QDateTime
             ]
+            encoded += [(i, self.geometry_v2) for i, field in enumerate(fields) if is_geometry_field(field)]
 
         progress = self._progress
         written = 0
@@ -226,6 +227,18 @@ class Writer:
         back.readQVariant()
         marker = back.readUInt32()
         return back.status() == QDataStream.Status.Ok and marker == STREAM_CHECK_MARKER
+
+    def geometry_v2(self, value):
+        """v2 files do not keep the values of geometry fields where Qt cannot stream them (Qt 5). v3 is
+        used for these layers unless the settings forbid it: that must not stop the save of all the others."""
+        if type(value) in SAFE_TYPES:
+            return value
+        key = type(value)
+        if key not in self._streamable:
+            self._streamable[key] = self.can_stream(value)
+            if not self._streamable[key]:
+                log_warning("The values of geometry fields are not kept in v2 files")
+        return value if self._streamable[key] else None
 
     @staticmethod
     def datetime_v2(value):

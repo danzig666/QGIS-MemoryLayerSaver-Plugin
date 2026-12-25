@@ -54,6 +54,7 @@ class MemoryLayerSaver(LayerConnector):
         # These are used by connect_layer, which runs when attaching in the parent constructor
         self.has_modified_layers = False
         self.load_failed = False
+        self._failed_file = None
         self._busy = False
         self._fingerprints = {}
         self._stored_place = None
@@ -221,6 +222,7 @@ class MemoryLayerSaver(LayerConnector):
             except Exception as e:
                 # From there on the file holds more than the layers, it must not be overwritten
                 self.load_failed = True
+                self._failed_file = self.separate_file(filepath)
                 self._keep_embedded = True
                 log_error(f"Error reloading memory layers: {e}")
                 QMessageBox.warning(
@@ -266,6 +268,7 @@ class MemoryLayerSaver(LayerConnector):
         if any(layer.isEditable() for layer in empty):
             # Their fields cannot be replaced under an edit session. The data must still not be overwritten.
             self.load_failed = True
+            self._failed_file = self.separate_file(filepath)
             self._keep_embedded = True
             iface.messageBar().pushMessage(
                 self.tr("Memory Layer Saver"),
@@ -350,7 +353,7 @@ class MemoryLayerSaver(LayerConnector):
                 progress.finish()
 
         self.discard_embedded_data()
-        self.load_failed = False
+        self.load_failed = self.load_failed and self.failed_file_is_elsewhere(filepath)
         self.set_stored_state(layers)
 
     def stand_aside_for_original_plugin(self):
@@ -432,7 +435,7 @@ class MemoryLayerSaver(LayerConnector):
             self.remove_data_file(BACKUP_SUFFIX)
         self.remove_data_file("")
         self.discard_embedded_data()
-        self.load_failed = False
+        self.load_failed = self.load_failed and self.failed_file_is_elsewhere(filepath)
         self.set_stored_state([])
 
     def needs_rewrite(self, layers):
@@ -448,7 +451,7 @@ class MemoryLayerSaver(LayerConnector):
 
     def may_overwrite(self, filepath, layers):
         """Whether the existing data may be replaced. Does not ask for an intended removal of the layers."""
-        if self.load_failed:
+        if self.load_failed and not self.failed_file_is_elsewhere(filepath):
             if not self.confirm_overwrite(
                 self.tr(
                     "The data of this project could not be loaded completely when it was opened. "
@@ -475,6 +478,16 @@ class MemoryLayerSaver(LayerConnector):
                 self.push_not_saved_warning()
                 return False
         return True
+
+    @staticmethod
+    def separate_file(filepath):
+        """The path of a file next to the project, None for the data embedded in it"""
+        return None if filepath in QgsProject.instance().attachedFiles() else filepath
+
+    def failed_file_is_elsewhere(self, filepath):
+        """Whether the separate file which could not be loaded is not the one being saved, as when a copy of
+        the project is saved. It holds more than the layers, and has to stay protected after that."""
+        return self._failed_file not in (None, filepath) and QFileInfo(self._failed_file).exists()
 
     def confirm_overwrite(self, message):
         answer = QMessageBox.warning(

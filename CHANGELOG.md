@@ -3,6 +3,14 @@
 This is the changelog of a fork of [Memory Layer Saver](https://github.com/YoannQDQ/qgis-memory-layer-saver). Versions up to 6.0.1 are the original project,
 and all issue numbers below refer to its issue tracker.
 
+## [6.2.5] - 2026-12-25
+- Memory layers in which an edit left a geometry of another type than the layer's (for example a geometry collection in
+  a polygon layer) are loaded completely again. Before, that feature and everything after it stayed empty. Projects
+  already saved this way load correctly too
+- A separate `.mldata` file that could not be loaded completely is no longer overwritten without a question after a copy
+  of the project was saved, for example by an autosave plugin
+- "Restore layers from file" also restores tables without geometry. They came back as invalid, empty layers
+
 ## [6.2.4] - 2026-12-24
 Data safety:
 - With "Embed mldata file" turned off, projects with embedded data opened with empty memory layers. The data is now

@@ -394,8 +394,16 @@ class Reader:
         if not 0 <= kept <= len(batch):
             raise MldataError(f"Some features were refused by the memory provider: {dp.lastError()}")
         ids = [feat.id() for feat, (_f, placeholder) in zip(added[:kept], batch[:kept]) if placeholder]
+        geometries = {}
         for feat, placeholder in batch[kept:]:
             ok, added = dp.addFeatures([feat], QgsFeatureSink.Flag.FastInsert)
+            geometry = None
+            if not ok and feat.hasGeometry():
+                # An edit can leave a geometry of another type than the one of the layer: the provider takes
+                # it as a change, but refuses it in a new feature. It is put back the same way.
+                geometry = feat.geometry()
+                feat.clearGeometry()
+                ok, added = dp.addFeatures([feat], QgsFeatureSink.Flag.FastInsert)
             if not ok:
                 error = dp.lastError()
                 feat = self.compatible_feature(feat, fields)
@@ -407,8 +415,12 @@ class Reader:
                 self._problems.append(error)
                 if not ok:
                     raise MldataError(f"A feature was refused by the memory provider: {dp.lastError()}")
+            if geometry is not None:
+                geometries[added[0].id()] = geometry
             if placeholder:
                 ids.append(added[0].id())
+        if geometries:
+            dp.changeGeometryValues(geometries)
         return ids
 
     @staticmethod
@@ -437,4 +449,8 @@ def layer_name_from_id(layer_id):
 
 
 def wkb_type_name(wkb_type):
-    return QgsWkbTypes.displayString(Qgis.WkbType(int(wkb_type))) or "NoGeometry"
+    wkb_type = Qgis.WkbType(int(wkb_type))
+    if wkb_type == Qgis.WkbType.Unknown:
+        # No geometry was found in a v2 file. Memory layers of an unknown type are not valid.
+        return "NoGeometry"
+    return QgsWkbTypes.displayString(wkb_type) or "NoGeometry"

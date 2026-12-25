@@ -2107,6 +2107,82 @@ def export_asks_before_replacing_a_file_named_without_extension():
     assert target.read_bytes() != b"something else"
 
 
+@test
+def geometries_of_another_type_than_the_layer_are_loaded():
+    """An edit can store a line or a collection in a polygon layer, but the provider refuses it in a new feature"""
+    polygon = "POLYGON((0 0,1 0,1 1,0 0))"
+    for file_format in (FORMAT_ALWAYS_V2, FORMAT_ALWAYS_V3):
+        Settings.set_file_format(file_format)
+        path = new_project("t")
+        lyr = QgsVectorLayer("Polygon?crs=EPSG:23700&field=a:integer", "Mixed", "memory")
+        for i in range(5):
+            f = QgsFeature(lyr.fields())
+            f.setAttribute(0, i)
+            f.setGeometry(QgsGeometry.fromWkt(polygon))
+            lyr.dataProvider().addFeatures([f])
+        proj.addMapLayer(lyr)
+        layer("Next", 3)
+        lyr.startEditing()
+        lyr.changeGeometry(2, QgsGeometry.fromWkt(f"GEOMETRYCOLLECTION({polygon},LINESTRING(0 0,5 5))"))
+        lyr.changeGeometry(4, QgsGeometry.fromWkt("LINESTRING(0 0,5 5)"))
+        assert lyr.commitChanges(), lyr.commitErrors()
+        expected = [(f[0], f.geometry().asWkt()) for f in lyr.getFeatures()]
+        proj.write(path)
+        reopen(path)
+        assert not plugin.load_failed and not dialogs, dialogs
+        assert [(f[0], f.geometry().asWkt()) for f in get("Mixed").getFeatures()] == expected
+        assert get("Next").featureCount() == 3
+
+
+@test
+def damaged_separate_file_stays_protected_after_saving_a_copy():
+    """Plugins which save backup copies write the project under another name, then set its name back"""
+    Settings.set_mldata_embedded(False)
+    Settings.set_keep_backup(False)
+    path = new_project("t")
+    layer("A", 50), layer("B", 50), layer("C", 50)
+    proj.write(path)
+    mldata = Path(path + ".mldata")
+    half = mldata.read_bytes()[: mldata.stat().st_size // 2]
+    mldata.write_bytes(half)
+    reopen(path)
+    assert plugin.load_failed
+    dialogs.clear()
+
+    # The copy replaces nothing: there is no question, not even the second time
+    for _i in range(2):
+        proj.write(str(Path(path).with_name("t.bak.qgz")))
+        proj.setFileName(path)
+        edit_add_feature(next(lyr for lyr in proj.mapLayers().values() if lyr.featureCount()))
+    assert not dialogs, dialogs
+    proj.write(path)
+    assert dialogs and mldata.read_bytes() == half
+
+    answer["value"] = QMessageBox.StandardButton.Yes
+    proj.write(path)
+    assert mldata.read_bytes() != half and not plugin.load_failed
+    assert Path(path + ".mldata.failed-load.bak").read_bytes() == half
+
+
+@test
+def table_without_geometry_is_restored_from_a_v2_file():
+    path = new_project("t")
+    table = QgsVectorLayer("NoGeometry?field=a:integer", "Table", "memory")
+    f = QgsFeature(table.fields())
+    f.setAttribute(0, 7)
+    table.dataProvider().addFeatures([f])
+    proj.addMapLayer(table)
+    proj.write(path)
+    data = Path(path).with_name("x.mldata")
+    data.write_bytes(entry_bytes(path))
+    proj.clear()
+    with Reader(str(data)) as r:
+        infos = r.scan()
+    assert r.version == FORMAT_V2
+    (restored,) = layer_tools.restore_layers(str(data), infos)
+    assert restored.isValid() and [f[0] for f in restored.getFeatures()] == [7]
+
+
 def reset():
     proj.clear()
     dialogs.clear()
